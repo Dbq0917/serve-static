@@ -107,6 +107,19 @@ string or an array in preferred order.
 Enable or disable `Last-Modified` header, defaults to true. Uses the file
 system's last modified value.
 
+##### precompressed
+
+Serve precompressed versions of files when the client supports them. Set to
+`true` to negotiate both Brotli (`.br`) and gzip (`.gz`) copies, or pass an
+array to select specific encodings, e.g. `['br', 'gzip']`. Defaults to `false`.
+
+When enabled, the request's `Accept-Encoding` header is negotiated by quality
+value; on a hit the matching `file.br` or `file.gz` is sent while keeping the
+`Content-Type` of the original file and adding `Content-Encoding` and
+`Vary: Accept-Encoding` headers. A compressed copy is only used when it is no
+newer than the original file. If no acceptable copy exists the original file is
+served instead.
+
 ##### maxAge
 
 Provide a max-age in milliseconds for http caching, defaults to 0. This

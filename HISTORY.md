@@ -1,3 +1,12 @@
+unreleased
+==========
+
+* Add `precompressed` option to serve pre-compressed `.br` and `.gz` files
+  based on the request's `Accept-Encoding` quality values, with short-lived
+  variant caching, concurrent probe coalescing, staleness checks against the
+  original file, and `Content-Encoding` / `Vary: Accept-Encoding` headers
+* deps: mime-types@^3.0.2
+
 2.2.1 / 2025-12-15
 ==================
 

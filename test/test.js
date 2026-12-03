@@ -1,9 +1,12 @@
 
 var assert = require('assert')
+var fs = require('fs')
 var http = require('http')
+var os = require('os')
 var path = require('path')
 var request = require('supertest')
 var serveStatic = require('..')
+var zlib = require('zlib')
 
 var fixtures = path.join(__dirname, '/fixtures')
 var relative = path.relative(process.cwd(), fixtures)
@@ -424,6 +427,311 @@ describe('serveStatic()', function () {
       request(createServer(fixtures, { immutable: true, maxAge: '1h' }))
         .get('/nums.txt')
         .expect('Cache-Control', 'public, max-age=3600, immutable', done)
+    })
+  })
+
+  describe('precompressed', function () {
+    var dir
+    var gzipBody
+    var brotliBody
+    var plainBody
+    var server
+
+    before(function (done) {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'serve-static-'))
+
+      plainBody = 'precompressed payload\n'
+      gzipBody = zlib.gzipSync(plainBody)
+      brotliBody = zlib.brotliCompressSync(plainBody)
+
+      fs.writeFileSync(path.join(dir, 'todo.txt'), plainBody)
+      fs.writeFileSync(path.join(dir, 'todo.txt.gz'), gzipBody)
+      fs.writeFileSync(path.join(dir, 'todo.txt.br'), brotliBody)
+
+      var oldTime = new Date(Date.now() - 60000)
+      fs.utimesSync(path.join(dir, 'todo.txt.gz'), oldTime, oldTime)
+      fs.utimesSync(path.join(dir, 'todo.txt.br'), oldTime, oldTime)
+
+      fs.writeFileSync(path.join(dir, 'plain.txt'), 'plain payload\n')
+
+      server = createServer(dir, { precompressed: true })
+      server.listen(0, done)
+    })
+
+    after(function () {
+      server.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    it('should serve the negotiated gzip variant', function (done) {
+      rawRequest(server, '/todo.txt', {
+        'Accept-Encoding': 'gzip'
+      }, function (res, body) {
+        assert.strictEqual(res.statusCode, 200)
+        assert.strictEqual(res.headers['content-encoding'], 'gzip')
+        assert.strictEqual(res.headers['content-type'], 'text/plain; charset=utf-8')
+        assert.strictEqual(res.headers.vary, 'Accept-Encoding')
+        assert.strictEqual(res.headers['content-length'], String(gzipBody.length))
+        assert.ok(body.equals(gzipBody))
+        assert.strictEqual(zlib.gunzipSync(body).toString(), plainBody)
+        done()
+      })
+    })
+
+    it('should serve the negotiated brotli variant', function (done) {
+      rawRequest(server, '/todo.txt', {
+        'Accept-Encoding': 'br'
+      }, function (res, body) {
+        assert.strictEqual(res.headers['content-encoding'], 'br')
+        assert.strictEqual(res.headers['content-type'], 'text/plain; charset=utf-8')
+        assert.strictEqual(res.headers.vary, 'Accept-Encoding')
+        assert.ok(body.equals(brotliBody))
+        assert.strictEqual(zlib.brotliDecompressSync(body).toString(), plainBody)
+        done()
+      })
+    })
+
+    it('should prefer brotli when both encodings share the same q value', function (done) {
+      rawRequest(server, '/todo.txt', {
+        'Accept-Encoding': 'gzip, br'
+      }, function (res, body) {
+        assert.strictEqual(res.headers['content-encoding'], 'br')
+        assert.ok(body.equals(brotliBody))
+        done()
+      })
+    })
+
+    it('should select the encoding with the higher q value', function (done) {
+      rawRequest(server, '/todo.txt', {
+        'Accept-Encoding': 'gzip;q=1, br;q=0.5'
+      }, function (res, body) {
+        assert.strictEqual(res.headers['content-encoding'], 'gzip')
+        assert.ok(body.equals(gzipBody))
+        done()
+      })
+    })
+
+    it('should ignore a q=0 encoding', function (done) {
+      rawRequest(server, '/todo.txt', {
+        'Accept-Encoding': 'gzip;q=0, br'
+      }, function (res, body) {
+        assert.strictEqual(res.headers['content-encoding'], 'br')
+        assert.ok(body.equals(brotliBody))
+        done()
+      })
+    })
+
+    it('should fall back to the original file without an Accept-Encoding header', function (done) {
+      rawRequest(server, '/todo.txt', {}, function (res, body) {
+        assert.strictEqual(res.statusCode, 200)
+        assert.strictEqual(res.headers['content-encoding'], undefined)
+        assert.strictEqual(res.headers['content-type'], 'text/plain; charset=utf-8')
+        assert.strictEqual(res.headers.vary, 'Accept-Encoding')
+        assert.strictEqual(body.toString(), plainBody)
+        done()
+      })
+    })
+
+    it('should fall back to the original file when no variant is accepted', function (done) {
+      rawRequest(server, '/todo.txt', {
+        'Accept-Encoding': 'deflate'
+      }, function (res, body) {
+        assert.strictEqual(res.headers['content-encoding'], undefined)
+        assert.strictEqual(body.toString(), plainBody)
+        done()
+      })
+    })
+
+    it('should fall back to the original file when no compressed copy exists', function (done) {
+      rawRequest(server, '/plain.txt', {
+        'Accept-Encoding': 'gzip, br'
+      }, function (res, body) {
+        assert.strictEqual(res.headers['content-encoding'], undefined)
+        assert.strictEqual(body.toString(), 'plain payload\n')
+        done()
+      })
+    })
+
+    it('should not serve a variant newer than the original file', function (done) {
+      var staleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'serve-static-stale-'))
+      var file = path.join(staleDir, 'stale.txt')
+      var gzip = path.join(staleDir, 'stale.txt.gz')
+
+      fs.writeFileSync(file, 'stale payload\n')
+      fs.writeFileSync(gzip, zlib.gzipSync('stale payload\n'))
+      fs.utimesSync(file, new Date(Date.now() - 60000), new Date(Date.now() - 60000))
+
+      var staleServer = createServer(staleDir, { precompressed: true })
+
+      staleServer.listen(0, function () {
+        rawRequest(staleServer, '/stale.txt', {
+          'Accept-Encoding': 'gzip'
+        }, function (res, body) {
+          staleServer.close()
+          fs.rmSync(staleDir, { recursive: true, force: true })
+          assert.strictEqual(res.headers['content-encoding'], undefined)
+          assert.strictEqual(body.toString(), 'stale payload\n')
+          done()
+        })
+      })
+    })
+
+    it('should stop serving a variant after the original file is replaced', function (done) {
+      var freshDir = fs.mkdtempSync(path.join(os.tmpdir(), 'serve-static-fresh-'))
+      var file = path.join(freshDir, 'fresh.txt')
+      var gzip = path.join(freshDir, 'fresh.txt.gz')
+      var freshServer = createServer(freshDir, { precompressed: true })
+
+      fs.writeFileSync(file, plainBody)
+      fs.writeFileSync(gzip, gzipBody)
+      fs.utimesSync(gzip, new Date(Date.now() - 60000), new Date(Date.now() - 60000))
+
+      freshServer.listen(0, function () {
+        rawRequest(freshServer, '/fresh.txt', { 'Accept-Encoding': 'gzip' }, function (res, body) {
+          assert.strictEqual(res.headers['content-encoding'], 'gzip')
+          assert.ok(body.equals(gzipBody))
+
+          var replaced = 'replaced payload\n'
+          fs.writeFileSync(file, replaced)
+          fs.utimesSync(file, new Date(), new Date())
+
+          rawRequest(freshServer, '/fresh.txt', { 'Accept-Encoding': 'gzip' }, function (res2, body2) {
+            freshServer.close()
+            fs.rmSync(freshDir, { recursive: true, force: true })
+            assert.strictEqual(res2.headers['content-encoding'], undefined)
+            assert.strictEqual(body2.toString(), replaced)
+            done()
+          })
+        })
+      })
+    })
+
+    it('should coalesce concurrent probes for the same path', function (done) {
+      var pending = 2
+      var failed = null
+
+      function finished (err) {
+        if (err) failed = err
+        pending -= 1
+        if (pending === 0) done(failed)
+      }
+
+      rawRequest(server, '/todo.txt', { 'Accept-Encoding': 'gzip' }, function (res, body) {
+        try {
+          assert.strictEqual(res.headers['content-encoding'], 'gzip')
+          assert.ok(body.equals(gzipBody))
+          finished()
+        } catch (e) {
+          finished(e)
+        }
+      })
+
+      rawRequest(server, '/todo.txt', { 'Accept-Encoding': 'br' }, function (res, body) {
+        try {
+          assert.strictEqual(res.headers['content-encoding'], 'br')
+          assert.ok(body.equals(brotliBody))
+          finished()
+        } catch (e) {
+          finished(e)
+        }
+      })
+    })
+
+    it('should be disabled by default', function (done) {
+      var defaultServer = createServer(dir)
+
+      defaultServer.listen(0, function () {
+        rawRequest(defaultServer, '/todo.txt', { 'Accept-Encoding': 'gzip' }, function (res, body) {
+          defaultServer.close()
+          assert.strictEqual(res.headers['content-encoding'], undefined)
+          assert.strictEqual(res.headers.vary, undefined)
+          assert.strictEqual(body.toString(), plainBody)
+          done()
+        })
+      })
+    })
+
+    it('should only enable the configured encodings', function (done) {
+      var gzipOnlyServer = createServer(dir, { precompressed: ['gzip'] })
+
+      gzipOnlyServer.listen(0, function () {
+        rawRequest(gzipOnlyServer, '/todo.txt', {
+          'Accept-Encoding': 'br'
+        }, function (res, body) {
+          gzipOnlyServer.close()
+          assert.strictEqual(res.headers['content-encoding'], undefined)
+          assert.strictEqual(body.toString(), plainBody)
+          done()
+        })
+      })
+    })
+
+    it('should honor the wildcard Accept-Encoding header', function (done) {
+      rawRequest(server, '/todo.txt', {
+        'Accept-Encoding': '*'
+      }, function (res, body) {
+        assert.strictEqual(res.headers['content-encoding'], 'br')
+        assert.ok(body.equals(brotliBody))
+        done()
+      })
+    })
+
+    it('should apply Range requests to the compressed variant bytes', function (done) {
+      rawRequest(server, '/todo.txt', {
+        'Accept-Encoding': 'gzip',
+        Range: 'bytes=0-3'
+      }, function (res, body) {
+        assert.strictEqual(res.statusCode, 206)
+        assert.strictEqual(res.headers['content-encoding'], 'gzip')
+        assert.strictEqual(res.headers['content-range'], 'bytes 0-3/' + gzipBody.length)
+        assert.ok(body.equals(gzipBody.subarray(0, 4)))
+        done()
+      })
+    })
+
+    it('should merge the Vary header with a user provided value', function (done) {
+      var customServer = createServer(dir, {
+        precompressed: true,
+        setHeaders: function (res) {
+          res.setHeader('Vary', 'Cookie')
+        }
+      })
+
+      customServer.listen(0, function () {
+        rawRequest(customServer, '/todo.txt', { 'Accept-Encoding': 'gzip' }, function (res) {
+          customServer.close()
+          assert.strictEqual(res.headers.vary, 'Cookie, Accept-Encoding')
+          done()
+        })
+      })
+    })
+
+    it('should serve a precompressed index file', function (done) {
+      var indexDir = fs.mkdtempSync(path.join(os.tmpdir(), 'serve-static-index-'))
+      var indexBody = '<h1>hi</h1>'
+      var indexGzip = zlib.gzipSync(indexBody)
+
+      fs.writeFileSync(path.join(indexDir, 'index.html'), indexBody)
+      fs.writeFileSync(path.join(indexDir, 'index.html.gz'), indexGzip)
+      fs.utimesSync(
+        path.join(indexDir, 'index.html.gz'),
+        new Date(Date.now() - 60000),
+        new Date(Date.now() - 60000)
+      )
+
+      var indexServer = createServer(indexDir, { precompressed: true })
+
+      indexServer.listen(0, function () {
+        rawRequest(indexServer, '/', { 'Accept-Encoding': 'gzip' }, function (res, body) {
+          indexServer.close()
+          fs.rmSync(indexDir, { recursive: true, force: true })
+          assert.strictEqual(res.statusCode, 200)
+          assert.strictEqual(res.headers['content-encoding'], 'gzip')
+          assert.strictEqual(res.headers['content-type'], 'text/html; charset=utf-8')
+          assert.ok(body.equals(indexGzip))
+          done()
+        })
+      })
     })
   })
 
@@ -858,6 +1166,30 @@ function createServer (dir, opts, fn) {
       res.end(err ? err.stack : 'sorry!')
     })
   })
+}
+
+function rawRequest (server, requestPath, headers, callback) {
+  var req = http.request({
+    port: server.address().port,
+    path: requestPath,
+    headers: headers
+  }, function onresponse (res) {
+    var chunks = []
+
+    res.on('data', function ondata (chunk) {
+      chunks.push(chunk)
+    })
+
+    res.on('end', function onend () {
+      callback(res, Buffer.concat(chunks))
+    })
+  })
+
+  req.on('error', function onerror (err) {
+    throw err
+  })
+
+  req.end()
 }
 
 function shouldHaveBody (buf) {
